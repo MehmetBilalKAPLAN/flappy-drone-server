@@ -1,5 +1,5 @@
 // server.js
-// Flappy Drone - Multiplayer Room Server (Faz 1: Oda sistemi)
+// Flappy Drone - Multiplayer Room + Gameplay Server (Faz 1 + Faz 2)
 // Deploy: Render.com -> Web Service -> Start Command: node server.js
 
 const WebSocket = require('ws');
@@ -16,7 +16,8 @@ const httpServer = http.createServer((req, res) => {
 const wss = new WebSocket.Server({ server: httpServer });
 
 // ---- Veri Yapıları ----
-// rooms: { roomCode: { code, isOpen, hostId, players: Map<playerId, {ws, name, ready}>, state: 'lobby'|'countdown'|'playing'|'results' } }
+// rooms: { roomCode: { code, isOpen, hostId, players: Map<playerId, {ws, name, ready, characterId, eliminated, finalScore}>,
+//                       state: 'lobby'|'countdown'|'playing'|'finished', eliminatedOrder: [playerId, ...] } }
 const rooms = new Map();
 
 function generateRoomCode() {
@@ -52,7 +53,13 @@ function broadcastToRoom(room, obj, excludePlayerId = null) {
 function getPlayerListSnapshot(room) {
     const list = [];
     for (const [pid, player] of room.players) {
-        list.push({ id: pid, name: player.name, isHost: pid === room.hostId, ready: player.ready });
+        list.push({
+            id: pid,
+            name: player.name,
+            isHost: pid === room.hostId,
+            ready: player.ready,
+            characterId: player.characterId || 0
+        });
     }
     return list;
 }
@@ -77,6 +84,11 @@ function removePlayerFromRoom(playerId, roomCode) {
     const room = rooms.get(roomCode);
     if (!room) return;
 
+    // Oyun sırasında ayrılan/kopan oyuncu varsa, elenme akışına sok (maçı bozmasın)
+    if (room.state === 'playing' && room.players.has(playerId)) {
+        handleElimination(room, playerId, 0);
+    }
+
     room.players.delete(playerId);
 
     if (room.players.size === 0) {
@@ -98,6 +110,64 @@ function removePlayerFromRoom(playerId, roomCode) {
         players: getPlayerListSnapshot(room),
         newHostId: room.hostId
     });
+}
+
+// 🔥 YENİ (Faz 2): Bir oyuncuyu elenmiş olarak işaretler, gerekiyorsa maçı bitirir.
+function handleElimination(room, playerId, score) {
+    const player = room.players.get(playerId);
+    if (!player || player.eliminated) return; // zaten elenmiş, tekrar işleme
+
+    player.eliminated = true;
+    player.finalScore = score;
+    room.eliminatedOrder.push(playerId);
+
+    broadcastToRoom(room, {
+        type: 'player_eliminated',
+        playerId: playerId,
+        score: score
+    });
+
+    const aliveIds = [...room.players.keys()].filter(pid => !room.players.get(pid).eliminated);
+
+    if (aliveIds.length <= 1) {
+        finalizeGame(room, aliveIds.length === 1 ? aliveIds[0] : null);
+    }
+}
+
+// 🔥 YENİ (Faz 2): Maçı bitirir, sıralamayı hesaplayıp yayınlar, odayı lobiye döndürür.
+function finalizeGame(room, winnerId) {
+    if (room.state !== 'playing') return; // zaten bitirilmiş
+    room.state = 'finished';
+
+    const rankings = [];
+    let rank = 1;
+
+    if (winnerId && room.players.has(winnerId)) {
+        const winner = room.players.get(winnerId);
+        rankings.push({ playerId: winnerId, name: winner.name, score: winner.finalScore || 0, rank: rank });
+        rank++;
+    }
+
+    // Elenme sırasının tersi: en son elenen = 2. sıra, en erken elenen = en kötü sıra
+    for (let i = room.eliminatedOrder.length - 1; i >= 0; i--) {
+        const pid = room.eliminatedOrder[i];
+        const p = room.players.get(pid);
+        if (!p) continue;
+        rankings.push({ playerId: pid, name: p.name, score: p.finalScore || 0, rank: rank });
+        rank++;
+    }
+
+    broadcastToRoom(room, { type: 'game_over', rankings: rankings });
+    console.log(`Maç bitti: ${room.code}`, rankings.map(r => `${r.rank}. ${r.name} (${r.score})`).join(', '));
+
+    // Odayı tekrar oynanabilir hale getir (lobiye dön)
+    room.state = 'lobby';
+    room.eliminatedOrder = [];
+    for (const [, p] of room.players) {
+        p.eliminated = false;
+        p.finalScore = 0;
+        p.ready = true;
+    }
 }
 
 wss.on('connection', (ws) => {
@@ -124,6 +194,7 @@ wss.on('connection', (ws) => {
                 const roomCode = generateRoomCode();
                 const isOpen = !!msg.isOpen;
                 const playerName = (msg.playerName || 'Player').substring(0, 16);
+                const characterId = Number.isInteger(msg.characterId) ? msg.characterId : 0;
 
                 ws.playerName = playerName;
                 ws.roomCode = roomCode;
@@ -133,9 +204,10 @@ wss.on('connection', (ws) => {
                     isOpen: isOpen,
                     hostId: playerId,
                     state: 'lobby',
-                    players: new Map()
+                    players: new Map(),
+                    eliminatedOrder: []
                 };
-                room.players.set(playerId, { ws: ws, name: playerName, ready: true });
+                room.players.set(playerId, { ws: ws, name: playerName, ready: true, characterId: characterId, eliminated: false, finalScore: 0 });
                 rooms.set(roomCode, room);
 
                 send(ws, {
@@ -154,6 +226,7 @@ wss.on('connection', (ws) => {
             case 'join_room': {
                 const roomCode = (msg.roomCode || '').toUpperCase().trim();
                 const playerName = (msg.playerName || 'Player').substring(0, 16);
+                const characterId = Number.isInteger(msg.characterId) ? msg.characterId : 0;
                 const room = rooms.get(roomCode);
 
                 if (!room) {
@@ -171,7 +244,7 @@ wss.on('connection', (ws) => {
 
                 ws.playerName = playerName;
                 ws.roomCode = roomCode;
-                room.players.set(playerId, { ws: ws, name: playerName, ready: false });
+                room.players.set(playerId, { ws: ws, name: playerName, ready: false, characterId: characterId, eliminated: false, finalScore: 0 });
 
                 send(ws, {
                     type: 'room_joined',
@@ -227,6 +300,11 @@ wss.on('connection', (ws) => {
                 }
 
                 room.state = 'countdown';
+                room.eliminatedOrder = [];
+                for (const [, p] of room.players) {
+                    p.eliminated = false;
+                    p.finalScore = 0;
+                }
                 const sharedSeed = Math.floor(Math.random() * 2147483647);
 
                 broadcastToRoom(room, {
@@ -239,11 +317,33 @@ wss.on('connection', (ws) => {
                 console.log(`Oyun başlıyor: ${room.code} (seed: ${sharedSeed})`);
 
                 setTimeout(() => {
-                    if (rooms.has(room.code)) {
+                    if (rooms.has(room.code) && room.state === 'countdown') {
                         room.state = 'playing';
                         broadcastToRoom(room, { type: 'game_started' });
                     }
                 }, 3000);
+                break;
+            }
+
+            // 🔥 YENİ (Faz 2): Oyuncu pozisyonunu diğer oyunculara aktar (relay model, fizik sunucuda çalışmıyor)
+            case 'position_update': {
+                const room = rooms.get(ws.roomCode);
+                if (!room || room.state !== 'playing') return;
+                broadcastToRoom(room, {
+                    type: 'position_update',
+                    playerId: playerId,
+                    y: msg.y,
+                    vy: msg.vy
+                }, playerId);
+                break;
+            }
+
+            // 🔥 YENİ (Faz 2): Oyuncu elendi, skorunu bildiriyor
+            case 'eliminated': {
+                const room = rooms.get(ws.roomCode);
+                if (!room || room.state !== 'playing') return;
+                const score = Number.isInteger(msg.score) ? msg.score : 0;
+                handleElimination(room, playerId, score);
                 break;
             }
 
