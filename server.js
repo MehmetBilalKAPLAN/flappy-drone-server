@@ -185,7 +185,7 @@ wss.on('connection', (ws) => {
         try {
             msg = JSON.parse(raw);
         } catch (e) {
-            send(ws, { type: 'error', message: 'Geçersiz mesaj formatı' });
+            send(ws, { type: 'error', message: 'Invalid message format' });
             return;
         }
 
@@ -230,15 +230,15 @@ wss.on('connection', (ws) => {
                 const room = rooms.get(roomCode);
 
                 if (!room) {
-                    send(ws, { type: 'error', message: 'Oda bulunamadı' });
+                    send(ws, { type: 'error', message: 'Room not found' });
                     return;
                 }
                 if (room.state !== 'lobby') {
-                    send(ws, { type: 'error', message: 'Oyun zaten başladı' });
+                    send(ws, { type: 'error', message: 'Game already started' });
                     return;
                 }
                 if (room.players.size >= 4) {
-                    send(ws, { type: 'error', message: 'Oda dolu' });
+                    send(ws, { type: 'error', message: 'Room is full' });
                     return;
                 }
 
@@ -291,11 +291,11 @@ wss.on('connection', (ws) => {
                 const room = rooms.get(ws.roomCode);
                 if (!room) return;
                 if (room.hostId !== playerId) {
-                    send(ws, { type: 'error', message: 'Sadece host oyunu başlatabilir' });
+                    send(ws, { type: 'error', message: 'Only the host can start the game' });
                     return;
                 }
                 if (room.players.size < 2) {
-                    send(ws, { type: 'error', message: 'En az 2 oyuncu gerekli' });
+                    send(ws, { type: 'error', message: 'At least 2 players required' });
                     return;
                 }
 
@@ -348,7 +348,7 @@ wss.on('connection', (ws) => {
             }
 
             default:
-                send(ws, { type: 'error', message: 'Bilinmeyen mesaj tipi: ' + msg.type });
+                send(ws, { type: 'error', message: 'Unknown message type: ' + msg.type });
         }
     });
 
