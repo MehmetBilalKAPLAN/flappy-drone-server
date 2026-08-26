@@ -127,35 +127,31 @@ function handleElimination(room, playerId, score) {
         score: score
     });
 
+    // 🔥 DÜZELTME: Artık "1 kişi kalınca hemen bitir" YOK. Herkes SKORUNU AYRI AYRI
+    // biriktiriyor ve kendi düşene kadar oynamaya devam ediyor - maç sadece HERKES
+    // (son kişi dahil) elendiğinde bitiyor. Böylece 2 kişilik bir maçta biri ölünce
+    // diğeri otomatik "kazanan" ilan edilip oyundan atılmıyor, kendi ölümüne kadar
+    // oynamaya devam edebiliyor.
     const aliveIds = [...room.players.keys()].filter(pid => !room.players.get(pid).eliminated);
 
-    if (aliveIds.length <= 1) {
-        finalizeGame(room, aliveIds.length === 1 ? aliveIds[0] : null);
+    if (aliveIds.length === 0) {
+        finalizeGame(room);
     }
 }
 
-// 🔥 YENİ (Faz 2): Maçı bitirir, sıralamayı hesaplayıp yayınlar, odayı lobiye döndürür.
-function finalizeGame(room, winnerId) {
+// 🔥 DÜZELTME (Faz 2 v2): Artık "son hayatta kalan otomatik kazanır" mantığı yok -
+// herkes kendi ölümüne kadar oynadığı için gerçek final skorları var, sıralama
+// SADECE SKORA göre yapılıyor (en yüksek skor = 1.).
+function finalizeGame(room) {
     if (room.state !== 'playing') return; // zaten bitirilmiş
     room.state = 'finished';
 
-    const rankings = [];
-    let rank = 1;
-
-    if (winnerId && room.players.has(winnerId)) {
-        const winner = room.players.get(winnerId);
-        rankings.push({ playerId: winnerId, name: winner.name, score: winner.finalScore || 0, rank: rank });
-        rank++;
+    const entries = [];
+    for (const [pid, p] of room.players) {
+        entries.push({ playerId: pid, name: p.name, score: p.finalScore || 0 });
     }
-
-    // Elenme sırasının tersi: en son elenen = 2. sıra, en erken elenen = en kötü sıra
-    for (let i = room.eliminatedOrder.length - 1; i >= 0; i--) {
-        const pid = room.eliminatedOrder[i];
-        const p = room.players.get(pid);
-        if (!p) continue;
-        rankings.push({ playerId: pid, name: p.name, score: p.finalScore || 0, rank: rank });
-        rank++;
-    }
+    entries.sort((a, b) => b.score - a.score);
+    const rankings = entries.map((e, i) => ({ ...e, rank: i + 1 }));
 
     broadcastToRoom(room, { type: 'game_over', rankings: rankings });
     console.log(`Maç bitti: ${room.code}`, rankings.map(r => `${r.rank}. ${r.name} (${r.score})`).join(', '));
@@ -195,6 +191,8 @@ wss.on('connection', (ws) => {
                 const isOpen = !!msg.isOpen;
                 const playerName = (msg.playerName || 'Player').substring(0, 16);
                 const characterId = Number.isInteger(msg.characterId) ? msg.characterId : 0;
+                // 🔥 YENİ: Host'un o anki tema seçimi - tüm maç boyunca bu tema kullanılacak
+                const hostTheme = typeof msg.theme === 'string' ? msg.theme.substring(0, 40) : 'DEFAULT';
 
                 ws.playerName = playerName;
                 ws.roomCode = roomCode;
@@ -203,6 +201,7 @@ wss.on('connection', (ws) => {
                     code: roomCode,
                     isOpen: isOpen,
                     hostId: playerId,
+                    hostTheme: hostTheme,
                     state: 'lobby',
                     players: new Map(),
                     eliminatedOrder: []
@@ -311,6 +310,7 @@ wss.on('connection', (ws) => {
                     type: 'game_starting',
                     countdownSeconds: 3,
                     seed: sharedSeed,
+                    theme: room.hostTheme || 'DEFAULT',
                     players: getPlayerListSnapshot(room)
                 });
 
