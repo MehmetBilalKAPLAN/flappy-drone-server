@@ -172,6 +172,10 @@ wss.on('connection', (ws) => {
     ws.roomCode = null;
     ws.playerName = 'Player';
 
+    // 🔥 YENİ: Ping/pong kalp atışı takibi - bu bayrak "bağlantı hâlâ canlı mı" kontrolü için kullanılır
+    ws.isAlive = true;
+    ws.on('pong', () => { ws.isAlive = true; });
+
     console.log(`Bağlantı geldi: ${playerId}`);
 
     send(ws, { type: 'connected', playerId: playerId });
@@ -319,7 +323,12 @@ wss.on('connection', (ws) => {
                 setTimeout(() => {
                     if (rooms.has(room.code) && room.state === 'countdown') {
                         room.state = 'playing';
-                        broadcastToRoom(room, { type: 'game_started' });
+                        // 🔥 KRİTİK DÜZELTME: Ortak başlangıç zaman damgası - her cihaz kendi yerel
+                        // sayacını mesajın KENDİSİNE ulaştığı anda başlatmak yerine, artık bu ORTAK
+                        // referans zamana göre "ne kadar süre geçti"yi hesaplıyor. Böylece ağ gecikmesi
+                        // farkından kaynaklanan sabit zaman kaymaları (senkron kayması) ortadan kalkıyor.
+                        const startTimeMillis = Date.now();
+                        broadcastToRoom(room, { type: 'game_started', startTimeMillis: startTimeMillis });
                     }
                 }, 3000);
                 break;
@@ -362,6 +371,26 @@ wss.on('connection', (ws) => {
     ws.on('error', (err) => {
         console.error(`WebSocket hatası (${playerId}):`, err.message);
     });
+});
+
+// 🔥 YENİ: Her 30 saniyede bir tüm bağlantılara "ping" gönderir. Bir bağlantı bir önceki
+// ping turuna "pong" ile cevap vermediyse (isAlive=false), o bağlantı ÖLÜ kabul edilip
+// zorla kapatılır (terminate). Bu, uygulaması aniden kapanan/çöken oyuncuların odalarda
+// "hayalet" olarak sonsuza kadar kalmasını önler - eskiden bu tespit çok uzun sürebiliyordu
+// (TCP'nin kendi zaman aşımı devreye girene kadar, bazen hiç girmeyebiliyordu).
+const heartbeatInterval = setInterval(() => {
+    wss.clients.forEach((ws) => {
+        if (ws.isAlive === false) {
+            console.log(`Ölü bağlantı temizleniyor: ${ws.playerId || '???'}`);
+            return ws.terminate(); // Bu, 'close' event'ini tetikler -> oda otomatik temizlenir
+        }
+        ws.isAlive = false;
+        ws.ping();
+    });
+}, 30000); // 30 saniyede bir kontrol
+
+wss.on('close', () => {
+    clearInterval(heartbeatInterval);
 });
 
 httpServer.listen(PORT, () => {
